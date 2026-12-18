@@ -225,8 +225,65 @@ class ServerFileManager:
             handle=handle,
         )
 
+    def _is_managed_plugin(self, target: Path) -> bool:
+        return (
+            os.name == "posix"
+            and self.root.parent == Path("/srv/minecraft")
+            and target.is_relative_to(self.root / "plugins")
+        )
+
     @staticmethod
-    def _atomic_write(target: Path, content: bytes, existing_stat: os.stat_result | None) -> None:
+    def _minecraft_group() -> int:
+        import grp
+
+        try:
+            return grp.getgrnam("minecraft").gr_gid
+        except KeyError as exc:
+            raise FileAccessDenied("Missing Minecraft service group. Nothing installed.") from exc
+
+    @staticmethod
+    def _set_plugin_access(fd: int, gid: int, mode: int) -> None:
+        os.fchown(fd, -1, gid)
+        # On Linux chmod changes the ACL mask, not the owning group's entry.
+        # Only normalize this newly created inode, never a live file or its parent.
+        if hasattr(os, "removexattr"):
+            try:
+                os.removexattr(fd, "system.posix_acl_access")
+            except OSError as exc:
+                if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+                    raise
+        os.fchmod(fd, mode)
+        info = os.fstat(fd)
+        if info.st_gid != gid or stat.S_IMODE(info.st_mode) != mode:
+            raise PermissionError("Incorrect plugin permissions")
+
+    def _check_plugin_file(self, target: Path, staged: Path, fd: int) -> None:
+        # The Manager user can read its own upload even if Paper cannot. Never
+        # inherit a stale group from a previous upload or expose the file to others.
+        gid = self._minecraft_group()
+        mode = 0o640 if target.suffix.lower() == ".jar" else 0o660
+        try:
+            self._set_plugin_access(fd, gid, mode)
+            info = os.fstat(fd)
+            # Use the existing read-only, no-symlink helper. POSIX ACLs and
+            # directory search permissions can defeat a mode-bit check.
+            subprocess.run(
+                [
+                    "/usr/bin/sudo", "-n", "-u", "minecraft", "/usr/local/sbin/read-minecraft-file",
+                    self.root.name, staged.relative_to(self.root).as_posix(),
+                ],
+                check=True, timeout=30, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            if not os.path.samestat(info, staged.lstat()):
+                raise PermissionError("Staged file changed during verification")
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise FileAccessDenied(
+                "Could not verify plugin access as minecraft. Original file unchanged. "
+                "Check the agent's minecraft group, directory permissions and read helper."
+            ) from exc
+
+    def _atomic_write(self, target: Path, content: bytes, existing_stat: os.stat_result | None) -> None:
         file_descriptor = -1
         temporary_path: Path | None = None
         try:
@@ -234,35 +291,39 @@ class ServerFileManager:
                 prefix=".mc-manager-", dir=target.parent
             )
             temporary_path = Path(raw_temporary_path)
-            mode = (
-                stat.S_IMODE(existing_stat.st_mode) | stat.S_IRGRP | stat.S_IWGRP
-                if existing_stat
-                else 0o660
-            )
-            if hasattr(os, "fchmod"):
-                os.fchmod(file_descriptor, mode)
-            else:
-                os.chmod(temporary_path, mode)
-            if hasattr(os, "fchown"):
-                desired_uid = existing_stat.st_uid if existing_stat is not None else -1
-                desired_gid = (
-                    existing_stat.st_gid
-                    if existing_stat is not None
-                    else target.parent.stat().st_gid
+            plugin = self._is_managed_plugin(target)
+            if not plugin:
+                mode = (
+                    stat.S_IMODE(existing_stat.st_mode) | stat.S_IRGRP | stat.S_IWGRP
+                    if existing_stat
+                    else 0o660
                 )
-                try:
-                    os.fchown(file_descriptor, desired_uid, desired_gid)
-                except PermissionError:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(file_descriptor, mode)
+                else:
+                    os.chmod(temporary_path, mode)
+                if hasattr(os, "fchown"):
+                    desired_uid = existing_stat.st_uid if existing_stat is not None else -1
+                    desired_gid = (
+                        existing_stat.st_gid
+                        if existing_stat is not None
+                        else target.parent.stat().st_gid
+                    )
                     try:
-                        # A non-root manager can still select a group it belongs to.
-                        os.fchown(file_descriptor, -1, desired_gid)
+                        os.fchown(file_descriptor, desired_uid, desired_gid)
                     except PermissionError:
-                        # Set-group-ID server directories remain the final fallback.
-                        pass
+                        try:
+                            # A non-root manager can still select a group it belongs to.
+                            os.fchown(file_descriptor, -1, desired_gid)
+                        except PermissionError:
+                            # Set-group-ID server directories remain the final fallback.
+                            pass
             with os.fdopen(file_descriptor, "wb") as handle:
                 file_descriptor = -1
                 handle.write(content)
                 handle.flush()
+                if plugin:
+                    self._check_plugin_file(target, temporary_path, handle.fileno())
                 os.fsync(handle.fileno())
             os.replace(temporary_path, target)
             temporary_path = None
@@ -321,13 +382,26 @@ class ServerFileManager:
         if not target.parent.is_dir():
             raise ManagedFileNotFound("Parent directory not found")
         try:
-            target.mkdir(mode=0o2770)
-            os.chmod(target, 0o2770)
-            if hasattr(os, "chown"):
+            if self._is_managed_plugin(target):
+                gid = self._minecraft_group()
+                target.mkdir(mode=0o700)
                 try:
-                    os.chown(target, -1, target.parent.stat().st_gid)
-                except PermissionError:
-                    pass
+                    fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        self._set_plugin_access(fd, gid, 0o2770)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    target.rmdir()
+                    raise
+            else:
+                target.mkdir(mode=0o2770)
+                os.chmod(target, 0o2770)
+                if hasattr(os, "chown"):
+                    try:
+                        os.chown(target, -1, target.parent.stat().st_gid)
+                    except PermissionError:
+                        pass
         except FileExistsError as exc:
             raise FileConflict("A file or directory already exists at that path") from exc
         except OSError as exc:
